@@ -1,0 +1,605 @@
+import pulsectl
+from typing import TypedDict
+
+
+class VirtualDevice(TypedDict):
+    key: str
+    name: str
+    sink_name: str
+    module_id: int | None
+    target_sink: str | None  # Physical sink this virtual output routes to
+    loopback_module_id: int | None  # Loopback module connecting to target sink
+
+
+class VirtualInput(TypedDict):
+    key: str
+    name: str
+    sink_name: str
+    module_id: int | None
+    target_source: str | None  # Physical source this virtual input routes to
+    loopback_module_id: int | None  # Loopback module connecting from target source
+
+
+class AudioManager:
+    # Virtual output device profiles
+    VIRTUAL_OUTPUTS = [
+        {
+            "key": "gaming",
+            "name": "ROG V Audio - Gaming Output",
+            "sink_name": "rog_v_gaming",
+        },
+        {
+            "key": "chat",
+            "name": "ROG V Audio - Chat Output",
+            "sink_name": "rog_v_chat",
+        },
+        {
+            "key": "media",
+            "name": "ROG V Audio - Media Output",
+            "sink_name": "rog_v_media",
+        },
+        {"key": "aux", "name": "ROG V Audio - Aux Output", "sink_name": "rog_v_aux"},
+        {
+            "key": "stream",
+            "name": "ROG V Audio - Stream Output",
+            "sink_name": "rog_v_stream",
+        },
+    ]
+
+    # Virtual input device profile
+    VIRTUAL_INPUT = {
+        "key": "virtual_mic",
+        "name": "ROG V Audio - Virtual Mic",
+        "sink_name": "rog_v_virtual_mic",
+    }
+
+    def __init__(self):
+        self.pulse = pulsectl.Pulse("virtual-audio-gui")
+        self.created_devices: list[VirtualDevice] = []
+        self.virtual_input: VirtualInput | None = None
+        self._initialize_virtual_devices()
+
+    def _cleanup_existing_virtual_devices(self):
+        """Remove any existing virtual devices from previous runs."""
+        print("🧹 Checking for existing virtual devices...")
+        virtual_sink_names = {profile["sink_name"] for profile in self.VIRTUAL_OUTPUTS}
+        virtual_sink_names.add(self.VIRTUAL_INPUT["sink_name"])
+
+        # Get all modules
+        modules = self.pulse.module_list()
+        removed_count = 0
+
+        for module in modules:
+            if module.name == "module-null-sink" and module.argument:
+                # Check if this is one of our virtual sinks
+                for sink_name in virtual_sink_names:
+                    if f"sink_name={sink_name}" in module.argument:
+                        try:
+                            self.pulse.module_unload(module.index)
+                            print(
+                                f"  ✅ Removed existing: {sink_name} (module {module.index})"
+                            )
+                            removed_count += 1
+                        except Exception as e:
+                            print(f"  ❌ Failed to remove {sink_name}: {e}")
+                        break
+
+        if removed_count == 0:
+            print("  ℹ️ No existing virtual devices found")
+
+    def _initialize_virtual_devices(self):
+        """Create all virtual output devices on app start."""
+        # First, clean up any existing virtual devices from previous runs
+        self._cleanup_existing_virtual_devices()
+
+        default_sink = self._get_default_sink()
+        if not default_sink:
+            print("⚠️ No default sink found, skipping virtual device creation")
+            return
+
+        print(f"🎵 Creating virtual outputs based on: {default_sink.description}")
+
+        for profile in self.VIRTUAL_OUTPUTS:
+            try:
+                # Create null sink with proper description
+                # Note: PipeWire/PulseAudio truncates descriptions with spaces in quotes
+                # Use dots instead of spaces for full description to show in UI
+                sink_name = profile["sink_name"]
+                description = profile["name"].replace(" ", ".")
+                args = f"sink_name={sink_name} sink_properties=device.description={description}"
+                module_id = self.pulse.module_load("module-null-sink", args)
+
+                # Track the created device
+                device: VirtualDevice = {
+                    "key": profile["key"],
+                    "name": profile["name"],
+                    "sink_name": profile["sink_name"],
+                    "module_id": module_id,
+                    "target_sink": default_sink.name,
+                    "loopback_module_id": None,
+                }
+                self.created_devices.append(device)
+                print(f"  ✅ Created: {profile['name']} (module {module_id})")
+
+                # Create loopback to default sink
+                try:
+                    monitor_source = f"{sink_name}.monitor"
+                    loopback_args = f"source={monitor_source} sink={default_sink.name}"
+                    loopback_id = self.pulse.module_load(
+                        "module-loopback", loopback_args
+                    )
+                    device["loopback_module_id"] = loopback_id
+                    print(f"    ↪ Routed to: {default_sink.description}")
+                except Exception as e:
+                    print(f"    ⚠️ Failed to create loopback: {e}")
+            except Exception as e:
+                print(f"  ❌ Failed to create {profile['name']}: {e}")
+
+        # Create virtual input (null sink that acts as a virtual microphone)
+        print("🎤 Creating virtual input...")
+        default_source = self._get_default_source()
+        try:
+            sink_name = self.VIRTUAL_INPUT["sink_name"]
+            description = self.VIRTUAL_INPUT["name"].replace(" ", ".")
+            args = f"sink_name={sink_name} sink_properties=device.description={description}"
+            module_id = self.pulse.module_load("module-null-sink", args)
+
+            self.virtual_input = {
+                "key": self.VIRTUAL_INPUT["key"],
+                "name": self.VIRTUAL_INPUT["name"],
+                "sink_name": self.VIRTUAL_INPUT["sink_name"],
+                "module_id": module_id,
+                "target_source": default_source.name if default_source else None,
+                "loopback_module_id": None,
+            }
+            print(f"  ✅ Created: {self.VIRTUAL_INPUT['name']} (module {module_id})")
+
+            # Create loopback from default source to virtual input
+            if default_source:
+                try:
+                    loopback_args = f"source={default_source.name} sink={sink_name}"
+                    loopback_id = self.pulse.module_load(
+                        "module-loopback", loopback_args
+                    )
+                    self.virtual_input["loopback_module_id"] = loopback_id
+                    print(f"    ↪ Routed from: {default_source.description}")
+                except Exception as e:
+                    print(f"    ⚠️ Failed to create loopback: {e}")
+        except Exception as e:
+            print(f"  ❌ Failed to create virtual input: {e}")
+            self.virtual_input = None
+
+    def _get_default_sink(self):
+        """Get the default output device."""
+        try:
+            server_info = self.pulse.server_info()
+            default_sink_name = server_info.default_sink_name
+            print(f"Default sink name: {default_sink_name}")
+            sinks = self.pulse.sink_list()
+            for sink in sinks:
+                if sink.name == default_sink_name:
+                    return sink
+        except Exception as e:
+            print(f"Error getting default sink: {e}")
+        return None
+
+    def _get_default_source(self):
+        """Get the default input device."""
+        try:
+            server_info = self.pulse.server_info()
+            default_source_name = server_info.default_source_name
+            print(f"Default source name: {default_source_name}")
+            sources = self.pulse.source_list()
+            for source in sources:
+                if source.name == default_source_name:
+                    # Skip monitor sources
+                    if ".monitor" not in source.name:
+                        return source
+        except Exception as e:
+            print(f"Error getting default source: {e}")
+        return None
+
+    def cleanup(self):
+        """Remove all created virtual devices on app shutdown."""
+        print("🧹 Cleaning up virtual devices...")
+        for device in self.created_devices:
+            # Remove loopback first
+            if device["loopback_module_id"] is not None:
+                try:
+                    self.pulse.module_unload(device["loopback_module_id"])
+                except Exception as e:
+                    print(f"  ⚠️ Failed to remove loopback for {device['name']}: {e}")
+            # Then remove the virtual sink
+            if device["module_id"] is not None:
+                try:
+                    self.pulse.module_unload(device["module_id"])
+                    print(f"  ✅ Removed: {device['name']}")
+                except Exception as e:
+                    print(f"  ❌ Failed to remove {device['name']}: {e}")
+        self.created_devices.clear()
+
+        # Clean up virtual input
+        if self.virtual_input is not None:
+            # Remove loopback first
+            if self.virtual_input["loopback_module_id"] is not None:
+                try:
+                    self.pulse.module_unload(self.virtual_input["loopback_module_id"])
+                except Exception as e:
+                    print(
+                        f"  ⚠️ Failed to remove loopback for {self.virtual_input['name']}: {e}"
+                    )
+            # Then remove the virtual sink
+            if self.virtual_input["module_id"] is not None:
+                try:
+                    self.pulse.module_unload(self.virtual_input["module_id"])
+                    print(f"  ✅ Removed: {self.virtual_input['name']}")
+                except Exception as e:
+                    print(f"  ❌ Failed to remove virtual input: {e}")
+            self.virtual_input = None
+
+    def list_sinks(self):
+        with pulsectl.Pulse("virtual-audio-query") as pulse:
+            return pulse.sink_list()
+
+    def list_sources(self):
+        with pulsectl.Pulse("virtual-audio-query") as pulse:
+            return pulse.source_list()
+
+    def create_null_sink(self, sink_name: str, description: str):
+        args = (
+            f'sink_name={sink_name} sink_properties=device.description="{description}"'
+        )
+        with pulsectl.Pulse("virtual-audio-modify") as pulse:
+            pulse.module_load("module-null-sink", args)
+
+    def create_loopback(self, source_name: str, sink_name: str):
+        args = f"source={source_name} sink={sink_name}"
+        with pulsectl.Pulse("virtual-audio-modify") as pulse:
+            pulse.module_load("module-loopback", args)
+
+    def unload_module(self, module_id: int):
+        with pulsectl.Pulse("virtual-audio-modify") as pulse:
+            pulse.module_unload(module_id)
+
+    def list_modules(self):
+        with pulsectl.Pulse("virtual-audio-query") as pulse:
+            return pulse.module_list()
+
+    def get_virtual_sink_modules(self):
+        """Get all null-sink and loopback modules."""
+        modules = self.list_modules()
+        virtual_modules = []
+        for mod in modules:
+            if mod.name in ("module-null-sink", "module-loopback"):
+                virtual_modules.append(mod)
+        return virtual_modules
+
+    def get_physical_outputs(self):
+        """Get all physical output devices (sinks), excluding virtual ones."""
+        with pulsectl.Pulse("virtual-audio-query") as pulse:
+            sinks = pulse.sink_list()
+
+        physical = []
+        virtual_sink_names = {dev["sink_name"] for dev in self.created_devices}
+        virtual_sink_names.add(self.VIRTUAL_INPUT["sink_name"])
+
+        for sink in sinks:
+            # Skip our created virtual sinks (outputs and virtual mic)
+            if sink.name in virtual_sink_names:
+                continue
+            physical.append(
+                {
+                    "name": sink.name,
+                    "description": sink.description,
+                    "index": sink.index,
+                    "category": "output",
+                }
+            )
+        return physical
+
+    def get_physical_inputs(self):
+        """Get all physical input devices (sources/mics)."""
+        with pulsectl.Pulse("virtual-audio-query") as pulse:
+            sources = pulse.source_list()
+
+        physical = []
+        # Collect all our virtual sink names to exclude their monitors
+        virtual_sink_names = {dev["sink_name"] for dev in self.created_devices}
+        virtual_sink_names.add(self.VIRTUAL_INPUT["sink_name"])
+
+        for source in sources:
+            # Skip all monitor sources (they're virtual outputs of sinks)
+            if ".monitor" in source.name:
+                continue
+            # Extra check: skip if source name matches any of our virtual sink base names
+            if any(
+                source.name.startswith(sink_name) for sink_name in virtual_sink_names
+            ):
+                continue
+            physical.append(
+                {
+                    "name": source.name,
+                    "description": source.description,
+                    "index": source.index,
+                    "category": "input",
+                }
+            )
+        return physical
+
+    def _get_sink_details(self, sink_name: str | None) -> dict | None:
+        """Get details of a physical sink by name."""
+        if not sink_name:
+            return None
+        try:
+            with pulsectl.Pulse("virtual-audio-query") as pulse:
+                sinks = pulse.sink_list()
+                for sink in sinks:
+                    if sink.name == sink_name:
+                        return {
+                            "name": sink.name,
+                            "description": sink.description,
+                            "index": sink.index,
+                        }
+        except Exception as e:
+            print(f"Error getting sink details: {e}")
+        return None
+
+    def _get_source_details(self, source_name: str | None) -> dict | None:
+        """Get details of a physical source by name."""
+        if not source_name:
+            return None
+        try:
+            with pulsectl.Pulse("virtual-audio-query") as pulse:
+                sources = pulse.source_list()
+                for source in sources:
+                    if source.name == source_name:
+                        return {
+                            "name": source.name,
+                            "description": source.description,
+                            "index": source.index,
+                        }
+        except Exception as e:
+            print(f"Error getting source details: {e}")
+        return None
+
+    def get_virtual_outputs(self):
+        """Get all created virtual output devices with their status."""
+        return [
+            {
+                "key": dev["key"],
+                "name": dev["name"],
+                "sink_name": dev["sink_name"],
+                "module_id": dev["module_id"],
+                "target_sink": dev["target_sink"],
+                "device": self._get_sink_details(dev["target_sink"]),
+                "loopback_module_id": dev["loopback_module_id"],
+                "category": "virtual_output",
+            }
+            for dev in self.created_devices
+        ]
+
+    def get_virtual_input(self):
+        """Get the virtual input device (virtual microphone)."""
+        if self.virtual_input is None:
+            return None
+
+        return {
+            "key": self.virtual_input["key"],
+            "name": self.virtual_input["name"],
+            "sink_name": self.virtual_input["sink_name"],
+            "monitor_source": f"{self.virtual_input['sink_name']}.monitor",
+            "module_id": self.virtual_input["module_id"],
+            "target_source": self.virtual_input["target_source"],
+            "device": self._get_source_details(self.virtual_input["target_source"]),
+            "loopback_module_id": self.virtual_input["loopback_module_id"],
+            "category": "virtual_input",
+        }
+
+    def change_virtual_input_source(self, target_source_name: str):
+        """Change the physical source that the virtual input routes from.
+
+        Args:
+            target_source_name: The name of the physical source to route from
+        """
+        if self.virtual_input is None:
+            raise ValueError("Virtual input is not active")
+
+        if self.virtual_input["module_id"] is None:
+            raise ValueError("Virtual input module is not active")
+
+        # Remove existing loopback if present
+        if self.virtual_input["loopback_module_id"] is not None:
+            try:
+                self.pulse.module_unload(self.virtual_input["loopback_module_id"])
+                print(
+                    f"  🔌 Disconnected {self.virtual_input['name']} from {self.virtual_input['target_source']}"
+                )
+            except Exception as e:
+                print(f"  ⚠️ Failed to unload old loopback: {e}")
+
+        # Create new loopback from target source
+        loopback_args = (
+            f"source={target_source_name} sink={self.virtual_input['sink_name']}"
+        )
+        try:
+            loopback_id = self.pulse.module_load("module-loopback", loopback_args)
+            self.virtual_input["loopback_module_id"] = loopback_id
+            self.virtual_input["target_source"] = target_source_name
+
+            # Get source description for better logging
+            source_desc = target_source_name
+            try:
+                with pulsectl.Pulse("virtual-audio-query") as pulse:
+                    sources = pulse.source_list()
+                    for source in sources:
+                        if source.name == target_source_name:
+                            source_desc = source.description
+                            break
+            except Exception:
+                pass
+
+            print(f"  ✅ Connected {self.virtual_input['name']} from {source_desc}")
+        except Exception as e:
+            self.virtual_input["loopback_module_id"] = None
+            self.virtual_input["target_source"] = None
+            raise Exception(f"Failed to create loopback: {e}")
+
+    def change_virtual_output_sink(self, virtual_key: str, target_sink_name: str):
+        """Change the physical sink that a virtual output routes to.
+
+        Args:
+            virtual_key: The key identifier of the virtual output (e.g., 'gaming', 'chat')
+            target_sink_name: The name of the physical sink to route to
+        """
+        # Find the virtual device
+        device = None
+        for dev in self.created_devices:
+            if dev["key"] == virtual_key:
+                device = dev
+                break
+
+        if device is None:
+            raise ValueError(f"Virtual output '{virtual_key}' not found")
+
+        if device["module_id"] is None:
+            raise ValueError(f"Virtual output '{virtual_key}' is not active")
+
+        # Remove existing loopback if present
+        if device["loopback_module_id"] is not None:
+            try:
+                self.pulse.module_unload(device["loopback_module_id"])
+                print(
+                    f"  🔌 Disconnected {device['name']} from {device['target_sink']}"
+                )
+            except Exception as e:
+                print(f"  ⚠️ Failed to unload old loopback: {e}")
+
+        # Create new loopback to target sink
+        monitor_source = f"{device['sink_name']}.monitor"
+        loopback_args = f"source={monitor_source} sink={target_sink_name}"
+        try:
+            loopback_id = self.pulse.module_load("module-loopback", loopback_args)
+            device["loopback_module_id"] = loopback_id
+            device["target_sink"] = target_sink_name
+
+            # Get sink description for better logging
+            sink_desc = target_sink_name
+            try:
+                with pulsectl.Pulse("virtual-audio-query") as pulse:
+                    sinks = pulse.sink_list()
+                    for sink in sinks:
+                        if sink.name == target_sink_name:
+                            sink_desc = sink.description
+                            break
+            except Exception:
+                pass
+
+            print(f"  ✅ Connected {device['name']} to {sink_desc}")
+        except Exception as e:
+            device["loopback_module_id"] = None
+            device["target_sink"] = None
+            raise Exception(f"Failed to create loopback: {e}")
+
+    def change_all_virtual_outputs_sink(self, target_sink_name: str):
+        """Change the physical sink for all virtual outputs at once.
+
+        Args:
+            target_sink_name: The name of the physical sink to route all outputs to
+        """
+        errors = []
+        successes = []
+
+        for device in self.created_devices:
+            try:
+                self.change_virtual_output_sink(device["key"], target_sink_name)
+                successes.append(device["name"])
+            except Exception as e:
+                errors.append(f"{device['name']}: {e}")
+
+        if errors:
+            error_msg = "; ".join(errors)
+            raise Exception(f"Some outputs failed: {error_msg}")
+
+        return successes
+
+    def check_and_fix_disconnected_devices(self):
+        """Check for disconnected physical devices and reroute to available devices.
+
+        Returns:
+            dict with 'fixed' list of devices that were rerouted, and 'errors' list
+        """
+        fixed = []
+        errors = []
+
+        # Get current physical sinks and sources
+        try:
+            with pulsectl.Pulse("virtual-audio-query") as pulse:
+                sinks = pulse.sink_list()
+                sources = pulse.source_list()
+                available_sink_names = {s.name for s in sinks}
+                available_source_names = {s.name for s in sources}
+        except Exception as e:
+            return {"fixed": [], "errors": [f"Failed to query devices: {e}"]}
+
+        # Check virtual outputs
+        for device in self.created_devices:
+            target_sink = device["target_sink"]
+            if target_sink and target_sink not in available_sink_names:
+                print(
+                    f"⚠️ Device {device['name']} target sink '{target_sink}' is disconnected"
+                )
+
+                # Find first available physical sink
+                physical_sinks = self.get_physical_outputs()
+                if physical_sinks:
+                    new_sink = physical_sinks[0]["name"]
+                    try:
+                        self.change_virtual_output_sink(device["key"], new_sink)
+                        fixed.append(
+                            {
+                                "device": device["name"],
+                                "old_target": target_sink,
+                                "new_target": new_sink,
+                            }
+                        )
+                        print(f"  ✅ Rerouted to {physical_sinks[0]['description']}")
+                    except Exception as e:
+                        errors.append(f"{device['name']}: {e}")
+                else:
+                    errors.append(f"{device['name']}: No available physical sinks")
+
+        # Check virtual input
+        if self.virtual_input:
+            target_source = self.virtual_input["target_source"]
+            if target_source and target_source not in available_source_names:
+                print(
+                    f"⚠️ Virtual input target source '{target_source}' is disconnected"
+                )
+
+                # Find first available physical source
+                physical_sources = self.get_physical_inputs()
+                if physical_sources:
+                    new_source = physical_sources[0]["name"]
+                    try:
+                        self.change_virtual_input_source(new_source)
+                        fixed.append(
+                            {
+                                "device": self.virtual_input["name"],
+                                "old_target": target_source,
+                                "new_target": new_source,
+                            }
+                        )
+                        print(
+                            f"  ✅ Rerouted from {physical_sources[0]['description']}"
+                        )
+                    except Exception as e:
+                        errors.append(f"{self.virtual_input['name']}: {e}")
+                else:
+                    errors.append(
+                        f"{self.virtual_input['name']}: No available physical sources"
+                    )
+
+        return {"fixed": fixed, "errors": errors}
+
+    def __del__(self):
+        self.cleanup()
